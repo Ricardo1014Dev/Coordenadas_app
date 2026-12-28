@@ -47,6 +47,21 @@ incluye las fotos. El KML conserva la estructura de ruta y puntos de los
 recorridos estimativos; agrega los datos de visita técnica como atributos
 `ExtendedData` de cada punto, para poder consultarlos como campos en QGIS.
 
+## Exportación de predios, visitas y registros
+
+Desde una plantación se pueden compartir tres archivos JSON separados. Cada
+archivo incluye `schema_version` y `exported_at`, junto con una colección raíz:
+`predios`, `visitas` o `registros`. Los predios incluyen el perímetro como
+geometría GeoJSON `Polygon`; las visitas referencian el predio mediante
+`predio_id` e incluyen la ruta GPS; los registros contienen los puntos de
+muestreo y referencian tanto el predio como la visita mediante `predio_id` y
+`visita_id`. Cada entidad usa un UUID persistente en `id`, independiente de los
+IDs locales de SQLite. Las fotos asociadas se incluyen como nombre de archivo y
+contenido Base64. Cada archivo incluye el título correspondiente y se nombra
+con el prefijo `1_PREDIOS_Y_UBICACIONES`, `2_JSON_DE_VISITAS` o
+`3_JSON_DE_REGISTROS`. Esta exportación prepara archivos para cargue externo,
+pero no invoca una API.
+
 ## Ejecutar
 
 ```sh

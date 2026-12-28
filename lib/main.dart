@@ -9,7 +9,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_compass/flutter_compass.dart';
-import 'package:flutter_map/flutter_map.dart';
+import 'package:flutter_map/flutter_map.dart';  
+
 import 'package:crypto/crypto.dart';
 import 'package:excel/excel.dart' hide Border;
 import 'package:file_picker/file_picker.dart';
@@ -21,10 +22,15 @@ import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:sqflite/sqflite.dart';
+import 'package:uuid/uuid.dart';
+
+import 'kml_polygon_import.dart';
 
 void main() {
   runApp(const CoordenadasApp());
 }
+
+String _nuevoIdExterno() => const Uuid().v4();
 
 class CoordenadasApp extends StatelessWidget {
   const CoordenadasApp({super.key});
@@ -551,6 +557,7 @@ class _InicioRecorridosPageState extends State<InicioRecorridosPage> {
   bool _cargando = true;
   bool _obteniendoUbicacion = false;
   bool _descargandoZonaActiva = false;
+  bool _mostrarPerimetros = true;
   bool _disposed = false;
   String? _error;
   Timer? _temporizadorCamara;
@@ -1037,6 +1044,16 @@ class _InicioRecorridosPageState extends State<InicioRecorridosPage> {
             },
             icon: const Icon(Icons.agriculture),
           ),
+          IconButton(
+            tooltip: _mostrarPerimetros
+                ? 'Ocultar perímetros'
+                : 'Mostrar perímetros',
+            onPressed: () =>
+                setState(() => _mostrarPerimetros = !_mostrarPerimetros),
+            icon: Icon(
+              _mostrarPerimetros ? Icons.layers : Icons.layers_outlined,
+            ),
+          ),
         ],
       ),
       body: _cargando
@@ -1065,6 +1082,25 @@ class _InicioRecorridosPageState extends State<InicioRecorridosPage> {
                         maxNativeZoom: 23,
                         tileProvider: EsriImageryTileProvider(),
                       ),
+                      if (_mostrarPerimetros)
+                        PolygonLayer(
+                          polygons: _plantaciones
+                              .where(
+                                (plantacion) =>
+                                    plantacion.perimetro?.isNotEmpty ?? false,
+                              )
+                              .map((plantacion) {
+                                final rings = plantacion.perimetro!;
+                                return Polygon(
+                                  points: rings.first,
+                                  holePointsList: rings.skip(1).toList(),
+                                  color: Colors.green.withValues(alpha: 0.08),
+                                  borderColor: Colors.limeAccent,
+                                  borderStrokeWidth: 3,
+                                );
+                              })
+                              .toList(),
+                        ),
                       MarkerLayer(
                         markers: _ciudades.map(_marcadorCiudad).toList(),
                       ),
@@ -1072,21 +1108,39 @@ class _InicioRecorridosPageState extends State<InicioRecorridosPage> {
                         markers: _plantaciones
                             .where(
                               (plantacion) =>
-                                  plantacion.latitud != null &&
-                                  plantacion.longitud != null,
+                                  (plantacion.latitud != null &&
+                                      plantacion.longitud != null) ||
+                                  (plantacion.perimetro?.isNotEmpty ?? false),
                             )
                             .map((plantacion) {
-                              final punto = LatLng(
-                                plantacion.latitud!,
-                                plantacion.longitud!,
-                              );
+                              final rings = plantacion.perimetro;
+                              final punto =
+                                  plantacion.latitud != null &&
+                                      plantacion.longitud != null
+                                  ? LatLng(
+                                      plantacion.latitud!,
+                                      plantacion.longitud!,
+                                    )
+                                  : KmlPolygonImport.center(rings!.first);
                               return Marker(
                                 point: punto,
                                 width: 220,
                                 height: 38,
                                 alignment: Alignment.center,
                                 child: GestureDetector(
-                                  onTap: () => _moverMapa(punto, 18),
+                                  onTap: () {
+                                    if (rings?.isNotEmpty ?? false) {
+                                      _mapController.fitCamera(
+                                        CameraFit.coordinates(
+                                          coordinates: rings!.first,
+                                          padding: const EdgeInsets.all(48),
+                                          maxZoom: 18,
+                                        ),
+                                      );
+                                    } else {
+                                      _moverMapa(punto, 18);
+                                    }
+                                  },
                                   child: Tooltip(
                                     message: 'Plantación: ${plantacion.nombre}',
                                     child: Stack(
@@ -1188,14 +1242,12 @@ class _InicioRecorridosPageState extends State<InicioRecorridosPage> {
                             ),
                           ],
                         ),
-                      RichAttributionWidget(
-                        attributions: [
-                          TextSourceAttribution(
-                            'Source: Esri, Vantor, Earthstar Geographics, '
-                            'and the GIS User Community. City names: Esri '
-                            'World Cities data.',
-                          ),
-                        ],
+                      ExpandableAttributionLayer(
+                        expandedBuilder: (context) => const Text(
+                          'Source: Esri, Vantor, Earthstar Geographics, '
+                          'and the GIS User Community. City names: Esri '
+                          'World Cities data.',
+                        ),
                       ),
                     ],
                   ),
@@ -1497,6 +1549,7 @@ class Proyecto {
     this.fechaInicio,
     this.fechaFin,
     this.fotoPath,
+    this.perimetro,
   });
 
   final int id;
@@ -1512,6 +1565,7 @@ class Proyecto {
   final String? fechaInicio;
   final String? fechaFin;
   final String? fotoPath;
+  final List<List<LatLng>>? perimetro;
 }
 
 enum EstadoRecorrido { detenido, activo, pausado, finalizado }
@@ -1551,7 +1605,7 @@ class PuntosDatabase {
     final databasePath = path.join(databasesPath, 'coordenadas.db');
     _database = await openDatabase(
       databasePath,
-      version: 15,
+      version: 17,
       onCreate: (database, version) async {
         await database.execute('''
           CREATE TABLE puntos (
@@ -1637,6 +1691,16 @@ class PuntosDatabase {
             'ALTER TABLE proyectos ADD COLUMN hectareaje REAL',
           );
         }
+        if (oldVersion < 16) {
+          if (!await _columnaExiste(database, 'proyectos', 'perimetro_json')) {
+            await database.execute(
+              'ALTER TABLE proyectos ADD COLUMN perimetro_json TEXT',
+            );
+          }
+        }
+        if (oldVersion < 17) {
+          await _agregarIdsExternos(database);
+        }
       },
     );
     return _database!;
@@ -1686,6 +1750,7 @@ class PuntosDatabase {
     await database.execute('''
       CREATE TABLE IF NOT EXISTS proyectos (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id_externo TEXT NOT NULL UNIQUE,
         nombre TEXT NOT NULL,
         descripcion TEXT NOT NULL DEFAULT '',
         responsable TEXT,
@@ -1697,7 +1762,8 @@ class PuntosDatabase {
         foto_path TEXT,
         variedad_palma TEXT,
         cantidad_palmas INTEGER,
-        hectareaje REAL
+        hectareaje REAL,
+        perimetro_json TEXT
       )
     ''');
   }
@@ -1723,15 +1789,14 @@ class PuntosDatabase {
     await database.execute(
       'ALTER TABLE proyectos ADD COLUMN cantidad_palmas INTEGER',
     );
-    await database.execute(
-      'ALTER TABLE proyectos ADD COLUMN hectareaje REAL',
-    );
+    await database.execute('ALTER TABLE proyectos ADD COLUMN hectareaje REAL');
   }
 
   static Future<void> _crearProyectoPredeterminado(Database database) async {
     final proyectos = await database.query('proyectos', limit: 1);
     if (proyectos.isEmpty) {
       await database.insert('proyectos', {
+        'id_externo': _nuevoIdExterno(),
         'nombre': 'Plantación inicial',
         'descripcion': 'Plantación creada automáticamente',
       });
@@ -1757,6 +1822,9 @@ class PuntosDatabase {
             fechaInicio: row['fecha_inicio'] as String?,
             fechaFin: row['fecha_fin'] as String?,
             fotoPath: row['foto_path'] as String?,
+            perimetro: KmlPolygonImport.decodeRings(
+              row['perimetro_json'] as String?,
+            ),
           ),
         )
         .toList();
@@ -1775,9 +1843,11 @@ class PuntosDatabase {
     String? fechaInicio,
     String? fechaFin,
     String? fotoPath,
+    List<List<LatLng>>? perimetro,
   }) async {
     final database = await PuntosDatabase.database;
     return database.insert('proyectos', {
+      'id_externo': _nuevoIdExterno(),
       'nombre': nombre,
       'descripcion': descripcion,
       'responsable': responsable,
@@ -1790,6 +1860,7 @@ class PuntosDatabase {
       'fecha_inicio': fechaInicio,
       'fecha_fin': fechaFin,
       'foto_path': fotoPath,
+      'perimetro_json': KmlPolygonImport.encodeRings(perimetro),
     });
   }
 
@@ -1799,6 +1870,7 @@ class PuntosDatabase {
     String? responsable,
     int? cantidadPalmas,
     double? hectareaje,
+    List<List<LatLng>>? perimetro,
   }) async {
     final database = await PuntosDatabase.database;
     await database.update(
@@ -1808,10 +1880,45 @@ class PuntosDatabase {
         'responsable': responsable,
         'cantidad_palmas': cantidadPalmas,
         'hectareaje': hectareaje,
+        'perimetro_json': KmlPolygonImport.encodeRings(perimetro),
       },
       where: 'id = ?',
       whereArgs: [id],
     );
+  }
+
+  static Future<void> _agregarIdsExternos(Database database) async {
+    for (final tabla in ['proyectos', 'recorridos', 'recorrido_puntos']) {
+      if (!await _columnaExiste(database, tabla, 'id_externo')) {
+        await database.execute('ALTER TABLE $tabla ADD COLUMN id_externo TEXT');
+      }
+      final filas = await database.query(
+        tabla,
+        columns: ['id'],
+        where: 'id_externo IS NULL',
+      );
+      for (final fila in filas) {
+        await database.update(
+          tabla,
+          {'id_externo': _nuevoIdExterno()},
+          where: 'id = ?',
+          whereArgs: [fila['id']],
+        );
+      }
+      await database.execute(
+        'CREATE UNIQUE INDEX IF NOT EXISTS ${tabla}_id_externo_unique '
+        'ON $tabla (id_externo)',
+      );
+    }
+  }
+
+  static Future<bool> _columnaExiste(
+    Database database,
+    String tabla,
+    String columna,
+  ) async {
+    final columnas = await database.rawQuery('PRAGMA table_info($tabla)');
+    return columnas.any((fila) => fila['name'] == columna);
   }
 
   static Future<void> eliminarPlantacion(int id) async {
@@ -1863,6 +1970,7 @@ class PuntosDatabase {
     await database.execute('''
     CREATE TABLE IF NOT EXISTS recorridos (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id_externo TEXT NOT NULL UNIQUE,
       proyecto_id INTEGER NOT NULL,
       nombre TEXT NOT NULL,
       estado TEXT NOT NULL,
@@ -1875,6 +1983,7 @@ class PuntosDatabase {
     await database.execute('''
     CREATE TABLE IF NOT EXISTS recorrido_puntos (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id_externo TEXT NOT NULL UNIQUE,
       recorrido_id INTEGER NOT NULL,
       latitud REAL NOT NULL,
       longitud REAL NOT NULL,
@@ -1941,6 +2050,7 @@ class PuntosDatabase {
   }) async {
     final database = await PuntosDatabase.database;
     return database.insert('recorridos', {
+      'id_externo': _nuevoIdExterno(),
       'proyecto_id': proyectoId,
       'nombre': nombre,
       'estado': 'activo',
@@ -2021,6 +2131,7 @@ class PuntosDatabase {
     }
     final database = await PuntosDatabase.database;
     await database.insert('recorrido_puntos', {
+      'id_externo': _nuevoIdExterno(),
       'recorrido_id': recorridoId,
       'latitud': posicion.latitude,
       'longitud': posicion.longitude,
@@ -2041,6 +2152,7 @@ class PuntosDatabase {
     final database = await PuntosDatabase.database;
     await database.transaction((transaction) async {
       final puntoId = await transaction.insert('recorrido_puntos', {
+        'id_externo': _nuevoIdExterno(),
         'recorrido_id': recorridoId,
         'latitud': posicion.latitude,
         'longitud': posicion.longitude,
@@ -2087,6 +2199,7 @@ class PuntosDatabase {
     );
     final numeroRegistro = (ultimoRegistro.first['numero']! as num).toInt() + 1;
     await database.insert('recorrido_puntos', {
+      'id_externo': _nuevoIdExterno(),
       'recorrido_id': recorridoId,
       'latitud': posicion.latitude,
       'longitud': posicion.longitude,
@@ -2298,6 +2411,7 @@ class TransferenciaPlantacion {
         _validarPunto(_mapa(punto, 'punto'));
       }
     }
+    KmlPolygonImport.decodeRings(proyecto['perimetro_json'] as String?);
     return ResumenTransferenciaPlantacion(
       nombre: nombre,
       cantidadRecorridos: recorridos.length,
@@ -2375,6 +2489,7 @@ class TransferenciaPlantacion {
       final database = await PuntosDatabase.database;
       return await database.transaction((transaction) async {
         final proyectoId = await transaction.insert('proyectos', {
+          'id_externo': _nuevoIdExterno(),
           'nombre': proyectoOrigen['nombre'],
           'descripcion': proyectoOrigen['descripcion'] ?? '',
           'responsable': proyectoOrigen['responsable'],
@@ -2386,8 +2501,9 @@ class TransferenciaPlantacion {
           'foto_path': proyectoFoto,
           'variedad_palma': proyectoOrigen['variedad_palma'],
           'cantidad_palmas': proyectoOrigen['cantidad_palmas'],
-            'hectareaje': proyectoOrigen['hectareaje'],
-          });
+          'hectareaje': proyectoOrigen['hectareaje'],
+          'perimetro_json': proyectoOrigen['perimetro_json'],
+        });
         for (final grupo in recorridosPreparados) {
           final estadoOrigen = grupo.datos['estado'] as String;
           final estadoImportado =
@@ -2396,6 +2512,7 @@ class TransferenciaPlantacion {
               ? EstadoRecorrido.detenido.name
               : estadoOrigen;
           final recorridoId = await transaction.insert('recorridos', {
+            'id_externo': _nuevoIdExterno(),
             'proyecto_id': proyectoId,
             'nombre': grupo.datos['nombre'],
             'estado': estadoImportado,
@@ -2406,6 +2523,7 @@ class TransferenciaPlantacion {
           });
           for (final punto in grupo.puntos) {
             await transaction.insert('recorrido_puntos', {
+              'id_externo': _nuevoIdExterno(),
               'recorrido_id': recorridoId,
               'latitud': punto.datos['latitud'],
               'longitud': punto.datos['longitud'],
@@ -2470,6 +2588,204 @@ class TransferenciaPlantacion {
       );
     }
   }
+}
+
+class ArchivosJsonPlantacion {
+  const ArchivosJsonPlantacion({
+    required this.predios,
+    required this.visitas,
+    required this.registros,
+  });
+
+  final Uint8List predios;
+  final Uint8List visitas;
+  final Uint8List registros;
+}
+
+enum TipoArchivoJsonPlantacion {
+  predios('Predios y ubicaciones', '1_PREDIOS_Y_UBICACIONES'),
+  visitas('Visitas', '2_JSON_DE_VISITAS'),
+  registros('Registros', '3_JSON_DE_REGISTROS');
+
+  const TipoArchivoJsonPlantacion(this.etiqueta, this.nombreArchivo);
+
+  final String etiqueta;
+  final String nombreArchivo;
+
+  Uint8List bytesDe(ArchivosJsonPlantacion archivos) => switch (this) {
+    predios => archivos.predios,
+    visitas => archivos.visitas,
+    registros => archivos.registros,
+  };
+}
+
+class ExportacionTresJson {
+  static const int _versionEsquema = 1;
+
+  static Future<ArchivosJsonPlantacion> exportar(int proyectoId) async {
+    final database = await PuntosDatabase.database;
+    final predios = await database.query(
+      'proyectos',
+      where: 'id = ?',
+      whereArgs: [proyectoId],
+      limit: 1,
+    );
+    if (predios.isEmpty) {
+      throw StateError('No se encontró la plantación seleccionada.');
+    }
+
+    final predio = predios.single;
+    final predioIdExterno = _idExterno(predio, 'predio');
+    final fotoPredio = Map<String, Object?>.from(predio);
+    await TransferenciaPlantacion._incluirFoto(fotoPredio);
+    final anillos = KmlPolygonImport.decodeRings(
+      predio['perimetro_json'] as String?,
+    );
+    final datosPredio = <String, Object?>{
+      'id': predioIdExterno,
+      'nombre': predio['nombre'],
+      'descripcion': predio['descripcion'],
+      'responsable': predio['responsable'],
+      'estado': predio['estado'],
+      'latitud': predio['latitud'],
+      'longitud': predio['longitud'],
+      'fecha_inicio': predio['fecha_inicio'],
+      'fecha_fin': predio['fecha_fin'],
+      'variedad_palma': predio['variedad_palma'],
+      'cantidad_palmas': predio['cantidad_palmas'],
+      'hectareaje': predio['hectareaje'],
+      'perimetro': anillos == null
+          ? null
+          : {'type': 'Polygon', 'coordinates': _coordenadasGeoJson(anillos)},
+      if (fotoPredio['foto_file_name'] != null)
+        'foto_file_name': fotoPredio['foto_file_name'],
+      if (fotoPredio['foto_base64'] != null)
+        'foto_base64': fotoPredio['foto_base64'],
+    };
+
+    final visitas = <Map<String, Object?>>[];
+    final registros = <Map<String, Object?>>[];
+    final recorridos = await database.query(
+      'recorridos',
+      where: 'proyecto_id = ?',
+      whereArgs: [proyectoId],
+      orderBy: 'inicio, id',
+    );
+    for (final recorrido in recorridos) {
+      final visitaIdExterno = _idExterno(recorrido, 'visita');
+      final puntosRuta = await database.query(
+        'recorrido_puntos',
+        columns: ['latitud', 'longitud', 'altitud', 'precision', 'fecha'],
+        where: 'recorrido_id = ? AND numero_registro IS NULL',
+        whereArgs: [recorrido['id']],
+        orderBy: 'fecha, id',
+      );
+      visitas.add({
+        'id': visitaIdExterno,
+        'predio_id': predioIdExterno,
+        'nombre': recorrido['nombre'],
+        'estado': recorrido['estado'],
+        'inicio': recorrido['inicio'],
+        'fin': recorrido['fin'],
+        'tipo': recorrido['tipo'],
+        'recomendacion_final': recorrido['recomendacion_final'],
+        'ruta': puntosRuta,
+      });
+
+      final puntosRegistro = await database.query(
+        'recorrido_puntos',
+        where: 'recorrido_id = ? AND numero_registro IS NOT NULL',
+        whereArgs: [recorrido['id']],
+        orderBy: 'numero_registro, fecha, id',
+      );
+      for (final punto in puntosRegistro) {
+        final evidencia = Map<String, Object?>.from(punto);
+        await TransferenciaPlantacion._incluirFoto(evidencia);
+        registros.add({
+          'id': _idExterno(punto, 'registro'),
+          'predio_id': predioIdExterno,
+          'visita_id': visitaIdExterno,
+          'numero_registro': punto['numero_registro'],
+          'latitud': punto['latitud'],
+          'longitud': punto['longitud'],
+          'altitud': punto['altitud'],
+          'precision': punto['precision'],
+          'fecha': punto['fecha'],
+          'racimos_verdes': punto['racimos_verdes'],
+          'racimos_pintones': punto['racimos_pintones'],
+          'inflorescencias': punto['inflorescencias'],
+          'datos_visita': _decodificarDatosVisita(punto['datos_visita']),
+          if (evidencia['foto_file_name'] != null)
+            'foto_file_name': evidencia['foto_file_name'],
+          if (evidencia['foto_base64'] != null)
+            'foto_base64': evidencia['foto_base64'],
+        });
+      }
+    }
+
+    final exportedAt = DateTime.now().toIso8601String();
+    return serializar(
+      predios: [datosPredio],
+      visitas: visitas,
+      registros: registros,
+      exportedAt: exportedAt,
+    );
+  }
+
+  static ArchivosJsonPlantacion serializar({
+    required List<Map<String, Object?>> predios,
+    required List<Map<String, Object?>> visitas,
+    required List<Map<String, Object?>> registros,
+    required String exportedAt,
+  }) {
+    return ArchivosJsonPlantacion(
+      predios: _codificar({
+        'titulo': 'PREDIOS Y UBICACIONES',
+        'schema_version': _versionEsquema,
+        'exported_at': exportedAt,
+        'predios': predios,
+      }),
+      visitas: _codificar({
+        'titulo': 'JSON DE VISITAS',
+        'schema_version': _versionEsquema,
+        'exported_at': exportedAt,
+        'visitas': visitas,
+      }),
+      registros: _codificar({
+        'titulo': 'JSON DE REGISTROS',
+        'schema_version': _versionEsquema,
+        'exported_at': exportedAt,
+        'registros': registros,
+      }),
+    );
+  }
+
+  static String _idExterno(Map<String, Object?> fila, String tipo) {
+    final value = fila['id_externo'];
+    if (value is! String || value.isEmpty) {
+      throw StateError('El $tipo no tiene un identificador externo válido.');
+    }
+    return value;
+  }
+
+  static List<List<List<double>>> _coordenadasGeoJson(
+    List<List<LatLng>> anillos,
+  ) {
+    return anillos.map((anillo) {
+      final coordinates = anillo
+          .map((point) => <double>[point.longitude, point.latitude])
+          .toList();
+      if (coordinates.isNotEmpty &&
+          (coordinates.first[0] != coordinates.last[0] ||
+              coordinates.first[1] != coordinates.last[1])) {
+        coordinates.add(List<double>.from(coordinates.first));
+      }
+      return coordinates;
+    }).toList();
+  }
+
+  static Uint8List _codificar(Map<String, Object?> json) =>
+      Uint8List.fromList(utf8.encode(jsonEncode(json)));
 }
 
 Map<String, Object?>? _decodificarDatosVisita(Object? value) {
@@ -3086,14 +3402,71 @@ class _ProyectosPageState extends State<ProyectosPage> {
           ],
           subject: 'Plantación ${proyecto.nombre}',
           text:
-              'Copia de la plantación y sus recorridos para importar '
-              'en Coordenadas.',
+              'Copia de la plantación, su perímetro y sus recorridos para '
+              'importar en Coordenadas.',
         ),
       );
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('No se pudo compartir la plantación: $error')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _transfiriendo = false);
+    }
+  }
+
+  Future<void> _exportarJson(Proyecto proyecto) async {
+    if (_transfiriendo || !mounted) return;
+    final tipo = await showDialog<TipoArchivoJsonPlantacion>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: const Text('Elige el JSON que quieres exportar'),
+        children: [
+          for (final tipo in TipoArchivoJsonPlantacion.values)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(dialogContext, tipo),
+              child: Text(tipo.etiqueta),
+            ),
+        ],
+      ),
+    );
+    if (tipo == null || !mounted) return;
+
+    setState(() => _transfiriendo = true);
+    try {
+      final exportacion = await ExportacionTresJson.exportar(proyecto.id);
+      final directorio = await getTemporaryDirectory();
+      final nombreSeguro = proyecto.nombre.trim().replaceAll(
+        RegExp(r'[^A-Za-z0-9_-]+'),
+        '_',
+      );
+      final sufijo = nombreSeguro.isEmpty
+          ? proyecto.id.toString()
+          : '${nombreSeguro}_${proyecto.id}';
+      final nombreArchivo = '${tipo.nombreArchivo}_$sufijo.json';
+      final archivo = File(path.join(directorio.path, nombreArchivo));
+      await archivo.writeAsBytes(tipo.bytesDe(exportacion), flush: true);
+      await SharePlus.instance.share(
+        ShareParams(
+          files: [
+            XFile(
+              archivo.path,
+              mimeType: 'application/json',
+              name: nombreArchivo,
+            ),
+          ],
+          subject: '${tipo.etiqueta} de ${proyecto.nombre}',
+          text: 'Archivo JSON de ${tipo.etiqueta.toLowerCase()}.',
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('No se pudo exportar ${tipo.etiqueta}: $error'),
+          ),
         );
       }
     } finally {
@@ -3121,7 +3494,8 @@ class _ProyectosPageState extends State<ProyectosPage> {
           content: Text(
             'Se agregará una copia nueva de "${resumen.nombre}" con '
             '${resumen.cantidadRecorridos} recorridos y '
-            '${resumen.cantidadPuntos} puntos/registros. '
+            '${resumen.cantidadPuntos} puntos/registros, además de su '
+            'perímetro si está incluido. '
             'No se sobrescribirán los datos existentes.',
           ),
           actions: [
@@ -3183,6 +3557,7 @@ class _ProyectosPageState extends State<ProyectosPage> {
         estado: 'Planificado',
         cantidadPalmas: datos.cantidadPalmas,
         hectareaje: datos.hectareaje,
+        perimetro: datos.perimetro,
       );
       await _cargarProyectos();
     } catch (error) {
@@ -3219,6 +3594,7 @@ class _ProyectosPageState extends State<ProyectosPage> {
           responsable: datos.responsable,
           cantidadPalmas: datos.cantidadPalmas,
           hectareaje: datos.hectareaje,
+          perimetro: datos.perimetro,
         );
         await _cargarProyectos();
       } catch (error) {
@@ -3348,15 +3724,31 @@ class _ProyectosPageState extends State<ProyectosPage> {
     }
   }
 
-  Future<({String nombre, String? responsable, int? cantidadPalmas, double? hectareaje})?> _pedirDatosProyecto({
-    Proyecto? proyecto,
-  }) async {
+  Future<
+    ({
+      String nombre,
+      String? responsable,
+      int? cantidadPalmas,
+      double? hectareaje,
+      List<List<LatLng>>? perimetro,
+    })?
+  >
+  _pedirDatosProyecto({Proyecto? proyecto}) async {
     if (!mounted) return null;
     var nombre = proyecto?.nombre ?? '';
     var responsable = proyecto?.responsable ?? '';
     var cantidadTexto = proyecto?.cantidadPalmas?.toString() ?? '';
     var hectareajeTexto = proyecto?.hectareaje?.toString() ?? '';
-    return showDialog<({String nombre, String? responsable, int? cantidadPalmas, double? hectareaje})>(
+    var perimetro = proyecto?.perimetro;
+    return showDialog<
+      ({
+        String nombre,
+        String? responsable,
+        int? cantidadPalmas,
+        double? hectareaje,
+        List<List<LatLng>>? perimetro,
+      })
+    >(
       context: context,
       useRootNavigator: true,
       builder: (dialogContext) => StatefulBuilder(
@@ -3409,6 +3801,80 @@ class _ProyectosPageState extends State<ProyectosPage> {
                       hintText: 'Ej. 12.5',
                     ),
                   ),
+                  const SizedBox(height: 16),
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      try {
+                        final archivo = await FilePicker.pickFile(
+                          type: FileType.custom,
+                          allowedExtensions: ['kml', 'kmz'],
+                        );
+                        if (archivo == null || !dialogContext.mounted) return;
+                        final bytes = await archivo.readAsBytes();
+                        if (!dialogContext.mounted) return;
+                        final poligonos = KmlPolygonImport.parse(
+                          bytes,
+                          extension: path.extension(archivo.name),
+                        );
+                        final seleccionado = poligonos.length == 1
+                            ? poligonos.single
+                            : await showDialog<ImportedKmlPolygon>(
+                                context: dialogContext,
+                                builder: (selectionContext) => AlertDialog(
+                                  title: const Text('Elegir perímetro'),
+                                  content: SizedBox(
+                                    width: 420,
+                                    height: 360,
+                                    child: ListView.builder(
+                                      itemCount: poligonos.length,
+                                      itemBuilder: (context, index) {
+                                        final poligono = poligonos[index];
+                                        return ListTile(
+                                          title: Text(poligono.name),
+                                          subtitle: Text(
+                                            '${poligono.vertexCount} vértices',
+                                          ),
+                                          onTap: () =>
+                                              Navigator.of(selectionContext)
+                                                  .pop(poligono),
+                                        );
+                                      },
+                                    ),
+                                  ),
+                                ),
+                              );
+                        if (seleccionado != null && dialogContext.mounted) {
+                          dialogSetState(() => perimetro = seleccionado.rings);
+                        }
+                      } catch (error) {
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                'No se pudo cargar el polígono: $error',
+                              ),
+                            ),
+                          );
+                        }
+                      }
+                    },
+                    icon: const Icon(Icons.polyline),
+                    label: Text(
+                      perimetro == null
+                          ? 'Insertar polígono'
+                          : 'Cambiar polígono',
+                    ),
+                  ),
+                  if (perimetro != null) ...[
+                    Text(
+                      'Perímetro cargado: ${perimetro!.first.length} vértices',
+                    ),
+                    TextButton.icon(
+                      onPressed: () => dialogSetState(() => perimetro = null),
+                      icon: const Icon(Icons.delete_outline),
+                      label: const Text('Quitar polígono'),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -3436,16 +3902,14 @@ class _ProyectosPageState extends State<ProyectosPage> {
                 if (hectareaje != null && hectareaje < 0) {
                   return;
                 }
-                Navigator.of(
-                  dialogContext,
-                  rootNavigator: true,
-                ).pop((
+                Navigator.of(dialogContext, rootNavigator: true).pop((
                   nombre: nombreFinal,
                   responsable: responsable.trim().isEmpty
                       ? null
                       : responsable.trim(),
                   cantidadPalmas: cantidad,
                   hectareaje: hectareaje,
+                  perimetro: perimetro,
                 ));
               },
               child: const Text('Guardar'),
@@ -3522,12 +3986,26 @@ class _ProyectosPageState extends State<ProyectosPage> {
                         padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
                         child: Align(
                           alignment: Alignment.centerRight,
-                          child: TextButton.icon(
-                            onPressed: _transfiriendo
-                                ? null
-                                : () => _compartirPlantacion(proyecto),
-                            icon: const Icon(Icons.share),
-                            label: const Text('Enviar plantación y registros'),
+                          child: Wrap(
+                            alignment: WrapAlignment.end,
+                            children: [
+                              TextButton.icon(
+                                onPressed: _transfiriendo
+                                    ? null
+                                    : () => _compartirPlantacion(proyecto),
+                                icon: const Icon(Icons.share),
+                                label: const Text(
+                                  'Enviar plantación y registros',
+                                ),
+                              ),
+                              OutlinedButton.icon(
+                                onPressed: _transfiriendo
+                                    ? null
+                                    : () => _exportarJson(proyecto),
+                                icon: const Icon(Icons.data_object),
+                                label: const Text('Exportar JSON'),
+                              ),
+                            ],
                           ),
                         ),
                       ),
@@ -3653,6 +4131,7 @@ class _RecorridosPageState extends State<RecorridosPage>
   int _registrosMuestreo = 0;
   bool _cargando = true;
   bool _iniciandoRecorrido = false;
+  bool _mostrarPerimetro = true;
   bool _registrandoMuestreo = false;
   bool _cargandoGuardadoMuestreo = false;
   bool _finalizandoRecorrido = false;
@@ -3805,7 +4284,22 @@ class _RecorridosPageState extends State<RecorridosPage>
         _ruta = [];
         _puntosMuestreo = [];
         _registrosMuestreo = 0;
-        if (mounted) setState(() {});
+        if (mounted) {
+          setState(() {});
+          final rings = widget.proyecto.perimetro;
+          if (rings?.isNotEmpty ?? false) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || _disposed) return;
+              _mapController.fitCamera(
+                CameraFit.coordinates(
+                  coordinates: rings!.first,
+                  padding: const EdgeInsets.all(48),
+                  maxZoom: 18,
+                ),
+              );
+            });
+          }
+        }
       }
     } catch (error) {
       if (!mounted) return;
@@ -4348,7 +4842,10 @@ class _RecorridosPageState extends State<RecorridosPage>
           ),
         ).listen((posicion) async {
           final ultimoPunto = _ultimaPosicion;
-          if (!PuntosDatabase.esPuntoValido(posicion, ultimoPunto: ultimoPunto)) {
+          if (!PuntosDatabase.esPuntoValido(
+            posicion,
+            ultimoPunto: ultimoPunto,
+          )) {
             return;
           }
           _ultimaPosicion = posicion;
@@ -4802,6 +5299,17 @@ class _RecorridosPageState extends State<RecorridosPage>
         ),
         backgroundColor: Theme.of(context).colorScheme.inversePrimary,
         actions: [
+          if (widget.proyecto.perimetro?.isNotEmpty ?? false)
+            IconButton(
+              tooltip: _mostrarPerimetro
+                  ? 'Ocultar perímetro'
+                  : 'Mostrar perímetro',
+              onPressed: () =>
+                  setState(() => _mostrarPerimetro = !_mostrarPerimetro),
+              icon: Icon(
+                _mostrarPerimetro ? Icons.layers : Icons.layers_outlined,
+              ),
+            ),
           IconButton(
             tooltip: 'Iniciar recorrido',
             onPressed: _iniciandoRecorrido ? null : _iniciarRecorrido,
@@ -4835,6 +5343,21 @@ class _RecorridosPageState extends State<RecorridosPage>
                         maxNativeZoom: 23,
                         tileProvider: EsriImageryTileProvider(),
                       ),
+                      if (_mostrarPerimetro &&
+                          (widget.proyecto.perimetro?.isNotEmpty ?? false))
+                        PolygonLayer(
+                          polygons: [
+                            Polygon(
+                              points: widget.proyecto.perimetro!.first,
+                              holePointsList: widget.proyecto.perimetro!
+                                  .skip(1)
+                                  .toList(),
+                              color: Colors.green.withValues(alpha: 0.08),
+                              borderColor: Colors.limeAccent,
+                              borderStrokeWidth: 3,
+                            ),
+                          ],
+                        ),
                       MarkerLayer(
                         markers: _ciudades.map(_marcadorCiudad).toList(),
                       ),
@@ -4977,14 +5500,12 @@ class _RecorridosPageState extends State<RecorridosPage>
                           );
                         }).toList(),
                       ),
-                      RichAttributionWidget(
-                        attributions: [
-                          TextSourceAttribution(
-                            'Source: Esri, Vantor, Earthstar Geographics, '
-                            'and the GIS User Community. City names: Esri '
-                            'World Cities data.',
-                          ),
-                        ],
+                      ExpandableAttributionLayer(
+                        expandedBuilder: (context) => const Text(
+                          'Source: Esri, Vantor, Earthstar Geographics, '
+                          'and the GIS User Community. City names: Esri '
+                          'World Cities data.',
+                        ),
                       ),
                     ],
                   ),
